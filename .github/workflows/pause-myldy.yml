@@ -1,0 +1,60 @@
+name: Withdraw the myldy.ru preview, retaining its release
+on:
+  push:
+    branches: [ops/pause-myldy-20261230]
+    paths: ['.github/workflows/pause-myldy.yml']
+permissions: {}
+concurrency:
+  group: cursed-drone-mydly-preview
+  cancel-in-progress: false
+
+jobs:
+  pause:
+    if: github.repository == 'myldy20/cursed-drone' && github.actor == github.repository_owner && github.ref == 'refs/heads/ops/pause-myldy-20261230'
+    runs-on: [self-hosted, myldy-vps, cursed-drone]
+    timeout-minutes: 4
+    env:
+      ROOT: /srv/www/cursed-drone
+      PUBLIC_URL: https://cursed-drone.myldy.ru
+    steps:
+      - name: Match the live release and switch only this preview to an empty document root
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_NAME" = "myldysite-cursed-drone"
+          test "$ROOT" = "/srv/www/cursed-drone"
+          test "$(realpath -e "$ROOT/releases")" = "$ROOT/releases"
+          test "$(date -u +%F)" = 2026-12-30
+          exec 9>"$ROOT/.production-deploy.lock"
+          flock -w 15 -x 9
+          current="$ROOT/current"
+          test -L "$current"
+          previous="$(readlink -e "$current")"
+          test "$(dirname "$previous")" = "$ROOT/releases"
+          test -s "$previous/index.html"
+          test ! -L "$previous/build.json"
+          python3 - "$previous/build.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          identity = json.loads(Path(sys.argv[1]).read_text())
+          if (identity.get("project") != "cursed-drone"
+              or identity.get("commit_sha") != "d1f4ae0f00441e33f20ecb12850fbe80c6004634"
+              or identity.get("content_hash") != "4729cb6659926461033646b749934e5a614db81aa49d131393142c2172ae1a77"):
+              raise SystemExit("Active checkout has changed. Leaving it alone.")
+          PY
+          curl -fsS --max-time 20 "$PUBLIC_URL/build.json" | cmp -s "$previous/build.json" -
+          paused="$ROOT/releases/paused-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          swap="$ROOT/.pause-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -m 0755 -- "$paused"
+          test "$(readlink -e "$current")" = "$previous"
+          ln -s "$paused" "$swap"
+          echo "retained_release=$(basename "$previous")"
+          mv -Tf "$swap" "$current"
+          test "$(readlink -e "$current")" = "$paused"
+          echo "empty_release=$(basename "$paused")"
+          # A transient network error must never republish the withdrawn site.
+          for path in / /index.html /build.json /index.js /index.wasm; do
+            code="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$PUBLIC_URL$path")"
+            echo "withdrawn_url=$path http=$code"
+            [[ "$code" == 404 || "$code" == 410 ]]
+          done
